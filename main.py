@@ -190,6 +190,233 @@ class IBLinkingButton(discord.ui.Button):
         
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
+class TicketView(discord.ui.View):
+    """Main ticket view with Open Ticket button"""
+    
+    def __init__(self):
+        super().__init__(timeout=None)  # Persistent view
+    
+    @discord.ui.button(
+        label="🎫 Open Ticket",
+        style=discord.ButtonStyle.primary,
+        custom_id="open_ticket"
+    )
+    async def open_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
+        """Handle ticket creation"""
+        try:
+            await self.create_ticket(interaction)
+        except Exception as e:
+            logger.error(f"Error creating ticket: {e}")
+            await interaction.response.send_message(
+                "❌ Failed to create ticket. Please try again or contact an administrator.",
+                ephemeral=True
+            )
+    
+    async def create_ticket(self, interaction: discord.Interaction):
+        """Create a new ticket channel"""
+        guild = interaction.guild
+        user = interaction.user
+        
+        if not guild:
+            await interaction.response.send_message(
+                "❌ This command can only be used in a server.",
+                ephemeral=True
+            )
+            return
+        
+        # Check if user already has a ticket
+        existing_ticket = discord.utils.get(
+            guild.channels,
+            name=f"ticket-{user.name.lower()}"
+        )
+        
+        if existing_ticket:
+            await interaction.response.send_message(
+                f"❌ You already have an open ticket: {existing_ticket.mention}",
+                ephemeral=True
+            )
+            return
+        
+        # Create ticket category if it doesn't exist
+        ticket_category = discord.utils.get(guild.categories, name="🎫 Tickets")
+        if not ticket_category:
+            ticket_category = await guild.create_category("🎫 Tickets")
+        
+        # Set up permissions for the ticket channel
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(read_messages=False),
+            user: discord.PermissionOverwrite(
+                read_messages=True,
+                send_messages=True,
+                read_message_history=True
+            ),
+            guild.me: discord.PermissionOverwrite(
+                read_messages=True,
+                send_messages=True,
+                manage_messages=True,
+                read_message_history=True
+            )
+        }
+        
+        # Add staff role permissions if it exists
+        staff_role = discord.utils.get(guild.roles, name="Staff") or discord.utils.get(guild.roles, name="Admin")
+        if staff_role:
+            overwrites[staff_role] = discord.PermissionOverwrite(
+                read_messages=True,
+                send_messages=True,
+                manage_messages=True,
+                read_message_history=True
+            )
+        
+        # Create the ticket channel
+        ticket_channel = await guild.create_text_channel(
+            f"ticket-{user.name.lower()}",
+            category=ticket_category,
+            overwrites=overwrites,
+            topic=f"Ticket opened by {user} ({user.id})"
+        )
+        
+        # Create welcome embed for the ticket
+        embed = discord.Embed(
+            title="🎫 Support Ticket",
+            description=f"Welcome {user.mention}! Your ticket has been created.",
+            color=0x00ff00
+        )
+        embed.add_field(
+            name="📝 How to use this ticket:",
+            value="• Describe your issue or question\n• Wait for staff response\n• Use the 🔒 button to close when resolved",
+            inline=False
+        )
+        embed.add_field(
+            name="⏰ Response Time:",
+            value="Staff typically respond within 1-24 hours",
+            inline=False
+        )
+        embed.set_footer(text=f"Ticket created at {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        
+        # Create ticket management view
+        ticket_management_view = TicketManagementView(user.id)
+        
+        # Send the welcome message
+        await ticket_channel.send(
+            content=f"{user.mention}",
+            embed=embed,
+            view=ticket_management_view
+        )
+        
+        # Respond to the original interaction
+        await interaction.response.send_message(
+            f"✅ Ticket created successfully! Please check {ticket_channel.mention}",
+            ephemeral=True
+        )
+        
+        logger.info(f"Ticket created: {ticket_channel.name} for user {user} ({user.id})")
+
+class TicketManagementView(discord.ui.View):
+    """View for managing an individual ticket"""
+    
+    def __init__(self, ticket_owner_id: int):
+        super().__init__(timeout=None)
+        self.ticket_owner_id = ticket_owner_id
+    
+    @discord.ui.button(
+        label="🔒 Close Ticket",
+        style=discord.ButtonStyle.danger,
+        custom_id="close_ticket"
+    )
+    async def close_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
+        """Close the ticket channel"""
+        try:
+            user = interaction.user
+            channel = interaction.channel
+            
+            if not isinstance(channel, discord.TextChannel):
+                await interaction.response.send_message(
+                    "❌ This command can only be used in a text channel.",
+                    ephemeral=True
+                )
+                return
+            
+            # Check if user has permission to close (ticket owner or staff)
+            is_ticket_owner = user.id == self.ticket_owner_id
+            is_staff = False
+            
+            # Check if user is a Member (guild user) and has staff roles
+            if isinstance(user, discord.Member):
+                is_staff = any(role.name.lower() in ['staff', 'admin', 'moderator'] for role in user.roles)
+            
+            if not (is_ticket_owner or is_staff):
+                await interaction.response.send_message(
+                    "❌ You don't have permission to close this ticket.",
+                    ephemeral=True
+                )
+                return
+            
+            # Create closing confirmation embed
+            embed = discord.Embed(
+                title="🔒 Ticket Closing",
+                description=f"This ticket will be closed in 10 seconds...",
+                color=0xff9900
+            )
+            embed.add_field(
+                name="Closed by:",
+                value=f"{user.mention} ({user})",
+                inline=False
+            )
+            embed.set_footer(text="Thank you for using our support system!")
+            
+            await interaction.response.send_message(embed=embed)
+            
+            # Wait 10 seconds then delete the channel
+            await asyncio.sleep(10)
+            await channel.delete()
+            
+            logger.info(f"Ticket closed: {channel.name} by {user} ({user.id})")
+            
+        except Exception as e:
+            logger.error(f"Error closing ticket: {e}")
+            try:
+                await interaction.followup.send(
+                    "❌ Failed to close ticket. Please contact an administrator.",
+                    ephemeral=True
+                )
+            except:
+                pass
+    
+    @discord.ui.button(
+        label="📌 Add Staff",
+        style=discord.ButtonStyle.secondary,
+        custom_id="add_staff"
+    )
+    async def add_staff(self, interaction: discord.Interaction, button: discord.ui.Button):
+        """Add additional staff members to the ticket"""
+        try:
+            user = interaction.user
+            
+            # Check if user has permission (staff only)
+            is_staff = False
+            if isinstance(user, discord.Member):
+                is_staff = any(role.name.lower() in ['staff', 'admin', 'moderator'] for role in user.roles)
+            
+            if not is_staff:
+                await interaction.response.send_message(
+                    "❌ Only staff members can add additional staff to tickets.",
+                    ephemeral=True
+                )
+                return
+            
+            await interaction.response.send_message(
+                "📌 To add staff members, mention them in the chat or ask an administrator to modify channel permissions.",
+                ephemeral=True
+            )
+            
+        except Exception as e:
+            logger.error(f"Error in add_staff: {e}")
+            await interaction.response.send_message(
+                "❌ An error occurred. Please contact an administrator.",
+                ephemeral=True
+            )
+
 @bot.event
 async def on_ready():
     """Bot startup event"""
@@ -467,8 +694,8 @@ async def check_server_readiness(ctx):
         )
         
         # Readiness assessment
-        ready_for_phase1 = cpu_count >= 4 and memory.total >= 7 * (1024**3)  # 7GB minimum
-        ready_for_phase2 = cpu_count >= 8 and memory.total >= 15 * (1024**3)  # 15GB minimum
+        ready_for_phase1 = (cpu_count is not None and cpu_count >= 4) and memory.total >= 7 * (1024**3)  # 7GB minimum
+        ready_for_phase2 = (cpu_count is not None and cpu_count >= 8) and memory.total >= 15 * (1024**3)  # 15GB minimum
         
         if ready_for_phase2:
             readiness = "🟢 Ready for Phase 2+ (15+ accounts)"
